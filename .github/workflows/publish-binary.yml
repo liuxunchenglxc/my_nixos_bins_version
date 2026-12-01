@@ -1,0 +1,277 @@
+name: Publish binary to GitHub Release
+
+run-name: Publish ${{ inputs.asset_name }} to ${{ inputs.release_tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag, e.g. wechat-4.1.13.29 or fdm-6.36.0.7128'
+        required: true
+        type: string
+      download_url:
+        description: 'Public HTTPS URL of the binary to download'
+        required: true
+        type: string
+      asset_name:
+        description: 'Filename to publish, e.g. WeChatLinux_x86_64.deb'
+        required: true
+        type: string
+      expected_sha256:
+        description: 'Optional upstream SHA-256 (64-char hex or sha256-... SRI) for verification'
+        required: false
+        type: string
+      release_title:
+        description: 'Optional Release title (defaults to the tag)'
+        required: false
+        type: string
+      release_notes:
+        description: 'Optional Markdown notes (used only when creating a new Release)'
+        required: false
+        type: string
+      prerelease:
+        description: 'Create the Release as a prerelease'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-binary-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Download, hash and publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Validate inputs
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          DOWNLOAD_URL: ${{ inputs.download_url }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: |
+          set -euo pipefail
+
+          # Keep names URL-safe and prevent path traversal or shell/Markdown injection.
+          [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
+            echo "Invalid release tag. Use letters, digits, dot, underscore and hyphen; do not use slashes." >&2
+            exit 1
+          }
+          [[ "$ASSET_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || {
+            echo "Invalid asset filename. Use letters, digits, dot, underscore, plus and hyphen; do not use spaces or slashes." >&2
+            exit 1
+          }
+          [[ "$DOWNLOAD_URL" == https://* ]] || {
+            echo "The download URL must use HTTPS." >&2
+            exit 1
+          }
+
+          if [[ -n "$EXPECTED_SHA256" ]]; then
+            if [[ "$EXPECTED_SHA256" =~ ^[Ss][Hh][Aa]256-[A-Za-z0-9+/]{43}=$ ]]; then
+              :
+            elif [[ "$EXPECTED_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+              :
+            else
+              echo "expected_sha256 must be a 64-character SHA-256 hex value or a sha256-... SRI value." >&2
+              exit 1
+            fi
+          fi
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32.1.0
+        with:
+          enable_kvm: false
+
+      - name: Download file and calculate Nix hash
+        id: artifact
+        shell: bash
+        env:
+          DOWNLOAD_URL: ${{ inputs.download_url }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: |
+          set -euo pipefail
+
+          file_path="$RUNNER_TEMP/$ASSET_NAME"
+          curl \
+            --fail \
+            --show-error \
+            --location \
+            --retry 3 \
+            --retry-all-errors \
+            --connect-timeout 30 \
+            --max-time 3600 \
+            --proto '=https' \
+            --proto-redir '=https' \
+            --output "$file_path" \
+            "$DOWNLOAD_URL"
+
+          [[ -s "$file_path" ]] || {
+            echo "Downloaded file is empty or missing." >&2
+            exit 1
+          }
+
+          size_bytes="$(stat -c '%s' "$file_path")"
+          # GitHub Release assets are limited to 2 GiB per file.
+          (( size_bytes < 2147483648 )) || {
+            echo "File is larger than GitHub's 2 GiB per-asset limit." >&2
+            exit 1
+          }
+
+          sha256_hex="$(sha256sum "$file_path" | cut -d ' ' -f 1)"
+          nix_hash="$(nix hash file --type sha256 --sri "$file_path")"
+
+          if [[ -n "$EXPECTED_SHA256" ]]; then
+            prefix="${EXPECTED_SHA256:0:7}"
+            if [[ "${prefix,,}" == "sha256-" ]]; then
+              expected_sri="sha256-${EXPECTED_SHA256:7}"
+              [[ "$expected_sri" == "$nix_hash" ]] || {
+                echo "Upstream SRI checksum mismatch." >&2
+                echo "Expected: $EXPECTED_SHA256" >&2
+                echo "Actual:   $nix_hash" >&2
+                exit 1
+              }
+            else
+              [[ "${EXPECTED_SHA256,,}" == "$sha256_hex" ]] || {
+                echo "Upstream SHA-256 checksum mismatch." >&2
+                echo "Expected: $EXPECTED_SHA256" >&2
+                echo "Actual:   $sha256_hex" >&2
+                exit 1
+              }
+            fi
+          fi
+
+          {
+            echo "file_path=$file_path"
+            echo "size_bytes=$size_bytes"
+            echo "sha256_hex=$sha256_hex"
+            echo "nix_hash=$nix_hash"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create Release if needed
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_TITLE: ${{ inputs.release_title }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          title="$RELEASE_TITLE"
+          [[ -n "$title" ]] || title="$RELEASE_TAG"
+
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; it will be reused."
+          else
+            notes_file="$RUNNER_TEMP/initial-release-notes.md"
+            if [[ -n "$RELEASE_NOTES" ]]; then
+              printf '%s\n' "$RELEASE_NOTES" > "$notes_file"
+            else
+              printf 'Binary assets published for `%s`.\n' "$RELEASE_TAG" > "$notes_file"
+            fi
+
+            args=(release create "$RELEASE_TAG" --repo "$GH_REPO" --title "$title" --notes-file "$notes_file")
+            if [[ "$PRERELEASE" == "true" ]]; then
+              args+=(--prerelease)
+            fi
+            gh "${args[@]}"
+          fi
+
+      - name: Upload binary to Release
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+          FILE_PATH: ${{ steps.artifact.outputs.file_path }}
+        run: |
+          set -euo pipefail
+          # Re-running with the same tag and filename replaces that asset only.
+          gh release upload "$RELEASE_TAG" "$FILE_PATH" \
+            --repo "$GH_REPO" \
+            --clobber
+
+      - name: Add Nix hash and download URL to Release notes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ASSET_NAME: ${{ inputs.asset_name }}
+          NIX_HASH: ${{ steps.artifact.outputs.nix_hash }}
+          SHA256_HEX: ${{ steps.artifact.outputs.sha256_hex }}
+        run: |
+          set -euo pipefail
+
+          asset_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${ASSET_NAME}"
+          current_body="$RUNNER_TEMP/release-body-current.md"
+          updated_body="$RUNNER_TEMP/release-body-updated.md"
+
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json body --jq '.body // ""' > "$current_body"
+
+          ASSET_URL="$asset_url" python3 - "$current_body" "$updated_body" <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          current_path, output_path = map(Path, sys.argv[1:3])
+          body = current_path.read_text(encoding="utf-8")
+
+          asset = os.environ["ASSET_NAME"]
+          asset_url = os.environ["ASSET_URL"]
+          nix_hash = os.environ["NIX_HASH"]
+          sha256_hex = os.environ["SHA256_HEX"]
+
+          start = f"<!-- nix-binary-asset:{asset} -->"
+          end = f"<!-- /nix-binary-asset:{asset} -->"
+          block = f"""{start}
+          ### {asset}
+
+          - Download: [{asset}]({asset_url})
+          - Nix SRI SHA-256: `{nix_hash}`
+          - SHA-256 (hex): `{sha256_hex}`
+
+          ```nix
+          src = pkgs.fetchurl {{
+            url = \"{asset_url}\";
+            hash = \"{nix_hash}\";
+          }};
+          ```
+          {end}"""
+
+          pattern = re.compile(re.escape(start) + r".*?" + re.escape(end), re.DOTALL)
+          if pattern.search(body):
+              body = pattern.sub(lambda _: block, body, count=1)
+          else:
+              body = body.rstrip() + "\n\n" + block + "\n"
+
+          output_path.write_text(body, encoding="utf-8")
+          PY
+
+          gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --notes-file "$updated_body"
+
+          {
+            echo "## Published binary"
+            echo
+            echo "- Release: [${RELEASE_TAG}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG})"
+            echo "- Asset: [${ASSET_NAME}](${asset_url})"
+            echo "- Size: ${{ steps.artifact.outputs.size_bytes }} bytes"
+            echo "- SHA-256 (hex): \`$SHA256_HEX\`"
+            echo "- Nix SRI: \`$NIX_HASH\`"
+            echo
+            echo '```nix'
+            echo 'src = pkgs.fetchurl {'
+            echo "  url = \"${asset_url}\";"
+            echo "  hash = \"$NIX_HASH\";"
+            echo '};'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
